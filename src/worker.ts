@@ -92,7 +92,8 @@ export class Live extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [scope]);
     if (scope === "list") {
-      if (new URL(req.url).searchParams.get("rev") !== this.listRev()) server.send("{}");
+      const current = new URL(req.url).searchParams.get("rev") === this.listRev();
+      if (!current || this.ctx.storage.kv.get("built") === undefined) server.send("{}");
       return new Response(null, { status: 101, webSocket: client });
     }
     const state = await this.ctx.storage.get<string>("state");
@@ -157,7 +158,6 @@ export class Live extends DurableObject<Env> {
     } catch (err) {
       console.error("list index update failed", err);
       this.failures++;
-      this.bumpRev();
       this.ctx.storage.kv.delete("built");
     }
     this.ping();
