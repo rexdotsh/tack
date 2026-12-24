@@ -36,6 +36,7 @@ type Meta = {
   versions: Version[];
 };
 type DocSummary = { slug: string; title: string; updatedAt: string; latest: number; versions: number; private: boolean };
+type DocList = { docs: DocSummary[]; rev: string };
 type UploadBody = {
   files?: Record<string, unknown>;
   size?: number;
@@ -82,6 +83,7 @@ function bye(ws: WebSocket) {
 
 export class Live extends DurableObject<Env> {
   private clock = 0;
+  private failures = 0;
   private touched = new Map<string, number>();
   private rebuilding?: Promise<boolean>;
 
@@ -89,9 +91,13 @@ export class Live extends DurableObject<Env> {
     const scope = req.headers.get("x-tack-scope") ?? "public";
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server, [scope]);
+    if (scope === "list") {
+      if (new URL(req.url).searchParams.get("rev") !== this.listRev()) server.send("{}");
+      return new Response(null, { status: 101, webSocket: client });
+    }
     const state = await this.ctx.storage.get<string>("state");
     const stored = (await this.ctx.storage.get<string>("scope")) ?? "public";
-    if (state && scope !== "list") {
+    if (state) {
       if (stored === scope) server.send(state);
       else bye(server);
     }
@@ -127,7 +133,11 @@ export class Live extends DurableObject<Env> {
     }
   }
 
-  async docs(): Promise<DocSummary[]> {
+  private listRev(): string {
+    return this.ctx.storage.kv.get<string>("rev") ?? "";
+  }
+
+  async docs(): Promise<DocList> {
     const { kv } = this.ctx.storage;
     const builtAt = kv.get<number>("built");
     if (builtAt === undefined) await this.rebuild();
@@ -140,7 +150,7 @@ export class Live extends DurableObject<Env> {
       );
     }
     const docs = [...kv.list<DocSummary>({ prefix: "doc:" })].map(([, d]) => d);
-    return docs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return { docs: docs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), rev: this.listRev() };
   }
 
   async docChanged(slug: string) {
@@ -148,9 +158,10 @@ export class Live extends DurableObject<Env> {
     this.touched.set(slug, n);
     try {
       const head = await this.env.BUCKET.head(metaKey(slug));
-      if (this.touched.get(slug) === n) this.setDoc(slug, head ? summary(head) : undefined);
+      if (this.touched.get(slug) === n && this.setDoc(slug, head ? summary(head) : undefined)) this.bumpRev();
     } catch (err) {
       console.error("list index update failed", err);
+      this.failures++;
       this.ctx.storage.kv.delete("built");
     }
     this.ping();
@@ -163,6 +174,7 @@ export class Live extends DurableObject<Env> {
   private async build(): Promise<boolean> {
     const { kv } = this.ctx.storage;
     const since = this.clock;
+    const failures = this.failures;
     const found = new Map((await listDocs(this.env)).map((d) => [d.slug, d]));
     const known = [...kv.list({ prefix: "doc:" })].map(([key]) => key.slice("doc:".length));
     let changed = false;
@@ -170,8 +182,13 @@ export class Live extends DurableObject<Env> {
       if ((this.touched.get(slug) ?? 0) > since) continue;
       if (this.setDoc(slug, found.get(slug))) changed = true;
     }
-    kv.put("built", Date.now());
+    if (changed) this.bumpRev();
+    if (failures === this.failures) kv.put("built", Date.now());
     return changed;
+  }
+
+  private bumpRev() {
+    this.ctx.storage.kv.put("rev", crypto.randomUUID());
   }
 
   private setDoc(slug: string, doc: DocSummary | undefined): boolean {
@@ -427,7 +444,7 @@ async function api(req: Request, env: Env, ctx: ExecutionContext, url: URL): Pro
 
   if (!slug) {
     if (req.method !== "GET") return fail(405, "method not allowed");
-    const docs = await indexedDocs(env);
+    const { docs } = await indexedDocs(env);
     return json({ ok: true, docs: docs.map((d) => ({ ...d, url: `${docsOrigin(env, url, d.private)}/${d.slug}` })) });
   }
   if (req.method === "GET") {
@@ -721,6 +738,9 @@ async function rename(req: Request, env: Env, url: URL, slug: string): Promise<R
     await deleteBlobs(env, to);
     await env.BUCKET.delete(metaKey(to));
     await unlock();
+    await live(env, LIST_LIVE)
+      .docChanged(to)
+      .catch((err) => console.error("list index update failed", err));
   };
   try {
     for (let i = 0; i < hashes.length; i += 4) {
@@ -779,12 +799,12 @@ function summary(o: R2Object): DocSummary {
   };
 }
 
-async function indexedDocs(env: Env): Promise<DocSummary[]> {
+async function indexedDocs(env: Env): Promise<DocList> {
   try {
     return await live(env, LIST_LIVE).docs();
   } catch (err) {
     console.error("list index failed", err);
-    return listDocs(env);
+    return { docs: await listDocs(env), rev: "" };
   }
 }
 
@@ -1106,7 +1126,7 @@ if (q) q.addEventListener("input", filter);`;
 
 const LIST_JS = `(function () {
   ${SOCKET_JS}
-  var timer = 0, stale = false, first = true;
+  var timer = 0, stale = false;
   var refresh = async function () {
     stale = false;
     var res = await fetch("/", { cache: "no-store" }).catch(function () { return null; });
@@ -1128,9 +1148,9 @@ const LIST_JS = `(function () {
     if (document.visibilityState === "visible" && stale) changed();
   });
   socket(
-    location.origin.replace(/^http/, "ws") + "/_live",
+    location.origin.replace(/^http/, "ws") + "/_live?rev=" + document.getElementById("count").dataset.rev,
     changed,
-    function () { if (!first) changed(); first = false; },
+    function () {},
     function () { return true; }
   );
 })();`;
@@ -1143,7 +1163,7 @@ function page(title: string, body: string, extraJs = ""): string {
 const time = (iso: string) => `<time datetime="${esc(iso)}">${esc(iso.slice(0, 16).replace("T", " "))}</time>`;
 
 async function indexPage(env: Env, url: URL): Promise<Response> {
-  const docs = await indexedDocs(env);
+  const { docs, rev } = await indexedDocs(env);
   const rows = docs
     .map((d) => {
       const origin = esc(docsOrigin(env, url, d.private));
@@ -1156,7 +1176,7 @@ async function indexPage(env: Env, url: URL): Promise<Response> {
   return html(
     page(
       "tack",
-      `<h1>📌 tack</h1><div class="m" id="count">${docs.length} doc${docs.length === 1 ? "" : "s"}</div>` +
+      `<h1>📌 tack</h1><div class="m" id="count" data-rev="${esc(rev)}">${docs.length} doc${docs.length === 1 ? "" : "s"}</div>` +
         (docs.length
           ? `<input id="q" placeholder="Filter…" autofocus><table><tbody>${rows}</tbody></table>`
           : `<div class="empty">Nothing here yet. Run <code>tack upload ./plan.html</code>.</div>`),
