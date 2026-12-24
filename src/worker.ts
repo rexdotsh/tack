@@ -85,7 +85,7 @@ export class Live extends DurableObject<Env> {
   private clock = 0;
   private failures = 0;
   private touched = new Map<string, number>();
-  private rebuilding?: Promise<boolean>;
+  private rebuilding?: Promise<void>;
 
   async fetch(req: Request): Promise<Response> {
     const scope = req.headers.get("x-tack-scope") ?? "public";
@@ -142,12 +142,7 @@ export class Live extends DurableObject<Env> {
     const builtAt = kv.get<number>("built");
     if (builtAt === undefined) await this.rebuild();
     else if (Date.now() - builtAt > INDEX_MS) {
-      this.ctx.waitUntil(
-        this.rebuild().then(
-          (changed) => changed && this.ping(),
-          (err) => console.error("list index rebuild failed", err),
-        ),
-      );
+      this.ctx.waitUntil(this.rebuild().catch((err) => console.error("list index rebuild failed", err)));
     }
     const docs = [...kv.list<DocSummary>({ prefix: "doc:" })].map(([, d]) => d);
     return { docs: docs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), rev: this.listRev() };
@@ -162,16 +157,17 @@ export class Live extends DurableObject<Env> {
     } catch (err) {
       console.error("list index update failed", err);
       this.failures++;
+      this.bumpRev();
       this.ctx.storage.kv.delete("built");
     }
     this.ping();
   }
 
-  private rebuild(): Promise<boolean> {
+  private rebuild(): Promise<void> {
     return (this.rebuilding ??= this.build().finally(() => (this.rebuilding = undefined)));
   }
 
-  private async build(): Promise<boolean> {
+  private async build(): Promise<void> {
     const { kv } = this.ctx.storage;
     const since = this.clock;
     const failures = this.failures;
@@ -182,9 +178,10 @@ export class Live extends DurableObject<Env> {
       if ((this.touched.get(slug) ?? 0) > since) continue;
       if (this.setDoc(slug, found.get(slug))) changed = true;
     }
-    if (changed) this.bumpRev();
     if (failures === this.failures) kv.put("built", Date.now());
-    return changed;
+    if (!changed) return;
+    this.bumpRev();
+    this.ping();
   }
 
   private bumpRev() {
@@ -1133,6 +1130,7 @@ const LIST_JS = `(function () {
     if (!res || !res.ok) return;
     var next = new DOMParser().parseFromString(await res.text(), "text/html");
     var oldBody = document.querySelector("tbody"), newBody = next.querySelector("tbody");
+    if (!oldBody && !newBody) return;
     if (!oldBody || !newBody) return location.reload();
     oldBody.innerHTML = newBody.innerHTML;
     document.getElementById("count").textContent = next.getElementById("count").textContent;
